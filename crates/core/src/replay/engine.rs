@@ -537,6 +537,12 @@ impl ReplayEngineFactory {
         });
         let g3_config = role.rank.g3_offload.take();
         let kvcr_config = role.rank.kvcr.take();
+        if role.rank.kv_connector.is_some() {
+            // Loads and saves take real time, which only a wall-clock pass driver spends.
+            return Err(ReplayError::InvalidSpec(
+                "kv_connector requires online execution".into(),
+            ));
+        }
         let pipeline_size = pipeline_parallel_size(&role.rank.timing_model)?;
         if kvcr_config.is_some() && pipeline_size > 1 {
             return Err(ReplayError::InvalidSpec(
@@ -950,6 +956,30 @@ mod belady_tests {
                 .build(0)
                 .is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod kv_connector_tests {
+    use super::*;
+
+    #[test]
+    fn offline_replay_rejects_a_kv_connector() {
+        let config = ReplayEngineConfig {
+            rank: EngineConfig {
+                kv_connector: Some(crate::engine::KvConnectorConfig {
+                    endpoint: "/run/kv.sock".into(),
+                    timeout_ms: 30_000,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let error = ReplayEngineFactory::new()
+            .role_factory(&config, WorkerStage::Aggregated, false)
+            .err()
+            .expect("offline replay has no driver for connector loads and saves");
+        assert!(error.to_string().contains("requires online execution"));
     }
 }
 

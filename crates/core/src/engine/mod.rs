@@ -11,6 +11,7 @@ pub(crate) mod belady;
 mod cache;
 mod common;
 mod config;
+mod external_kv_connector;
 pub(crate) mod fitted_timing;
 pub(crate) mod g3_offload;
 pub mod generalized;
@@ -53,6 +54,7 @@ pub use config::{
     SlidingWindowStateConfig, StateCacheConfig, TrtllmCapacityPolicy, TrtllmConfig, WorkerType,
 };
 pub(crate) use config::{MAX_PIPELINE_FILL_PASSES, afd_total_gpus};
+pub use external_kv_connector::{KvConnector, KvConnectorConfig};
 pub use fitted_timing::{FittedIterationTiming, missing_iteration_stores};
 pub use g3_offload::{G3IoStats, G3Stats};
 pub use handoff::{

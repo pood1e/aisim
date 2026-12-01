@@ -21,6 +21,7 @@ use crate::engine::common::protocols::{
     DirectRequest, EngineType, KvTransferTimingMode, MockEngineArgs,
     PreemptionMode as CorePreemptionMode, SglangArgs, WorkerType as CoreWorkerType,
 };
+use crate::engine::external_kv_connector::KvConnector;
 use crate::engine::generalized::{
     CommandContext, RankEngine, RankIdentity, RankPass, ScheduledPass,
 };
@@ -133,6 +134,26 @@ impl SchedulerRank {
         self.core.set_host_offload_observer(observer);
     }
 
+    pub(crate) fn kv_connector(&self) -> Option<&Arc<KvConnector>> {
+        match &self.core {
+            EngineCore::Vllm(core) => core.kv_connector(),
+            EngineCore::Sglang(_) => None,
+        }
+    }
+
+    pub(crate) fn set_kv_connector_in_process(&mut self) {
+        if let EngineCore::Vllm(core) = &mut self.core {
+            core.set_kv_connector_in_process();
+        }
+    }
+
+    pub(crate) fn kv_connector_runs_in_process(&self) -> bool {
+        match &self.core {
+            EngineCore::Vllm(core) => core.kv_connector_runs_in_process(),
+            EngineCore::Sglang(_) => false,
+        }
+    }
+
     pub(crate) fn decode_load(&self) -> Option<(usize, usize)> {
         match &self.core {
             EngineCore::Sglang(core) => Some(core.decode_load()),
@@ -179,7 +200,7 @@ impl SchedulerRank {
             normalize_sglang_attention_dp(&mut args, identity.dp_size.get())?;
         }
         let capture_kv_events = config.emit_kv_events;
-        let core = match config.backend {
+        let mut core = match config.backend {
             Backend::Vllm | Backend::Trtllm => EngineCore::Vllm(VllmCore::new_with_worker_rank(
                 args,
                 identity.worker_id,
@@ -196,6 +217,18 @@ impl SchedulerRank {
                 capture_kv_events,
             )),
         };
+        if let (Some(connector), EngineCore::Vllm(core)) = (&config.kv_connector, &mut core) {
+            ensure!(
+                identity.dp_size.get() == 1 || connector.endpoint.contains("{dp_rank}"),
+                "kv_connector.endpoint needs {{dp_rank}} when attention DP is above 1"
+            );
+            core.set_kv_connector(KvConnector::connect(
+                connector,
+                identity.worker_id,
+                identity.dp_rank,
+                config.block_size,
+            )?);
+        }
         let tracks_attention_dp_wait =
             identity.dp_size.get() > 1 && timing.tracks_attention_dp_wait();
         Ok(Self {

@@ -1226,6 +1226,8 @@ def _worker_engine_args(
         payload["g3_offload"] = cache.g3_offload.model_dump(mode="json")
     if cache.kvcr is not None:
         payload["kvcr"] = cache.kvcr.model_dump(mode="json")
+    if engine.kv_connector is not None:
+        payload["kv_connector"] = engine.kv_connector.model_dump(mode="json")
     if engine.kv_transfer is not None:
         transfer = engine.kv_transfer
         if transfer.bandwidth_gb_per_second is not None:

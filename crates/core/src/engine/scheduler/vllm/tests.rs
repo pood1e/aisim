@@ -3953,3 +3953,317 @@ mod forward_pass_metrics {
         );
     }
 }
+
+mod kv_connector {
+    use std::sync::Arc;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::engine::CacheTierAttribution;
+    use crate::engine::external_kv_connector::KvConnector;
+    use crate::engine::external_kv_connector::tests::{scripted, worker};
+    use crate::engine::scheduler::EnginePassResult;
+
+    fn request(id: u128, tokens: Vec<u32>, max_output_tokens: usize) -> DirectRequest {
+        DirectRequest {
+            uuid: Some(Uuid::from_u128(id)),
+            tokens,
+            max_output_tokens,
+            ..Default::default()
+        }
+    }
+
+    /// Six four-token blocks and a 22-token budget, behind `connector`.
+    fn six_block_core(connector: &Arc<KvConnector>) -> VllmCore {
+        let mut args = prefix_cache_args();
+        args.num_gpu_blocks = 6;
+        args.max_num_batched_tokens = Some(22);
+        let mut core = VllmCore::new(args);
+        core.set_kv_connector(connector.clone());
+        core
+    }
+
+    /// One pass and its step's loads and saves, in the pass driver's order.
+    fn pass(core: &mut VllmCore, connector: &KvConnector) -> EnginePassResult {
+        let pass = core.try_execute_hidden_pass(0.0).unwrap();
+        assert!(connector.has_step().unwrap() && connector.start_load().unwrap());
+        connector.wait_for_save().unwrap();
+        pass
+    }
+
+    #[test]
+    fn a_failed_lookup_fails_the_pass() {
+        let (connector, _peer) = scripted(30_000, |message| {
+            Some(if message["op"] == "lookup" {
+                json!({"error": "store unreachable"})
+            } else {
+                json!({"ok": true, "v": 1})
+            })
+        });
+        let mut core = six_block_core(&connector.unwrap());
+        let a = core.receive(request(1, (0..8).collect(), 1));
+        let error = core.try_execute_hidden_pass(0.0).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("store unreachable"),
+            "{error:#}"
+        );
+        // The pass stopped at the lookup: the request was not admitted as a miss.
+        assert_eq!(core.state().requests[&a].sequence.num_allocated_tokens(), 0);
+    }
+
+    fn lookup(id: Uuid, local: usize, len: usize) -> Value {
+        json!({"op": "lookup", "id": id.to_string(), "local": local, "len": len})
+    }
+
+    fn step(new: Value, resumed: Value, running: Value, finished: Value) -> Value {
+        json!({"op": "start_load", "step": {
+            "new": new, "resumed": resumed, "running": running, "finished": finished,
+        }})
+    }
+
+    #[test]
+    fn external_tokens_take_blocks_but_no_compute_or_budget_and_are_reusable_at_once() {
+        let mut args = prefix_cache_args();
+        args.max_num_batched_tokens = Some(2);
+        let mut core = VllmCore::new(args);
+        // More than a request can take: its last token is always computed.
+        let (connector, peer) = worker(|_| 100);
+        core.set_kv_connector(connector);
+        let a = core.receive(request(1, (0..10).collect(), 2));
+        let b = core.receive(request(2, (0..10).collect(), 2));
+        core.receive(request(3, (200..204).collect(), 2));
+
+        // `a` loads nine tokens. `b` finds their two full blocks in G1 in the
+        // same pass and loads the ninth; each computes one token. That spends
+        // the budget, so the third request is not looked up.
+        let pass = core.try_execute_hidden_pass(0.0).unwrap();
+        let attribution = |g1, host| CacheTierAttribution {
+            g1_reused_input_tokens: g1,
+            host_reused_input_tokens: host,
+        };
+        let admissions: Vec<_> = pass
+            .admissions
+            .iter()
+            .map(|admission| {
+                (
+                    admission.uuid,
+                    admission.reused_input_tokens,
+                    admission.cache_tier_attribution,
+                )
+            })
+            .collect();
+        assert_eq!(
+            admissions,
+            [
+                (a, 9, Some(attribution(0, 9))),
+                (b, 9, Some(attribution(8, 1)))
+            ]
+        );
+        let fpm = pass.fpm.unwrap();
+        assert_eq!((fpm.sum_prefill_tokens, fpm.sum_prefill_kv_tokens), (2, 18));
+        let cached: Vec<_> = pass
+            .output_signals
+            .iter()
+            .map(|signal| signal.cached_tokens)
+            .collect();
+        assert_eq!(cached, [Some(9), Some(9)]);
+        // Three blocks for `a`, and the partial third block of `b`.
+        assert_eq!(core.kv_manager.num_active_blocks(), 4);
+
+        drop(core);
+        let lookups: Vec<_> = peer
+            .join()
+            .unwrap()
+            .into_iter()
+            .filter(|message| message["op"] == "lookup")
+            .collect();
+        assert_eq!(lookups, [lookup(a, 0, 10), lookup(b, 8, 10)]);
+    }
+
+    #[test]
+    fn a_throttled_attention_dp_pass_admits_a_request_whose_prefill_is_loaded() {
+        let mut args = prefix_cache_args();
+        args.prefill_schedule_interval = 2;
+        let mut core = VllmCore::new(args);
+        let a = Uuid::from_u128(2);
+        let (connector, _peer) = worker(move |message| {
+            if message["id"] == a.to_string() {
+                100
+            } else {
+                0
+            }
+        });
+        core.set_kv_connector(connector.clone());
+        core.receive(request(1, (300..304).collect(), 5));
+        core.prepare_group_pass(0, 2);
+        pass(&mut core, &connector);
+        core.receive(request(2, (0..10).collect(), 2));
+        let b = core.receive(request(3, (100..110).collect(), 2));
+
+        // Off the prefill cadence, beside a running decode: vLLM still admits
+        // a request with only its last token left to compute.
+        core.prepare_group_pass(1, 2);
+        let pass = core.try_execute_hidden_pass(0.0).unwrap();
+        let admitted: Vec<_> = pass
+            .admissions
+            .iter()
+            .map(|admission| admission.uuid)
+            .collect();
+        assert_eq!(admitted, [a]);
+        assert_eq!(core.state().requests[&b].status, RequestStatus::Waiting);
+    }
+
+    #[test]
+    fn a_waiting_request_holds_nothing_and_each_pass_leaves_its_step() {
+        let b = Uuid::from_u128(2);
+        let (connector, peer) = worker(move |message| usize::from(message["id"] == b.to_string()));
+        let mut core = six_block_core(&connector);
+        assert!(!connector.has_step().unwrap() && !connector.start_load().unwrap());
+        let a = core.receive(request(1, (300..320).collect(), 1));
+        core.receive(request(2, (0..24).collect(), 1));
+
+        // `a` takes five of the six blocks and finishes; `b` is looked up
+        // with budget to spare, but does not fit yet.
+        pass(&mut core, &connector);
+        let waiting = &core.state().requests[&b];
+        assert_eq!(waiting.num_computed_tokens, 0);
+        assert_eq!(waiting.sequence.num_allocated_tokens(), 0);
+        // Looked up again, `b` loads one token and computes 22, then the last.
+        pass(&mut core, &connector);
+        pass(&mut core, &connector);
+        connector.close().unwrap();
+        drop((core, connector));
+
+        let (a, b) = (a.to_string(), b.to_string());
+        let request = |id: &str, tokens: std::ops::Range<u32>| {
+            let tokens: Vec<_> = tokens.collect();
+            json!({"op": "request", "id": id, "tokens": tokens})
+        };
+        let saved = json!({"op": "wait_for_save"});
+        assert_eq!(
+            peer.join().unwrap(),
+            [
+                json!({"op": "hello", "v": 1, "dp_rank": 1, "block_size": 4}),
+                request(&a, 300..320),
+                request(&b, 0..24),
+                lookup(Uuid::from_u128(1), 0, 20),
+                lookup(Uuid::from_u128(2), 0, 24),
+                step(
+                    json!([{"id": a, "local": 0, "external": 0, "scheduled": 20}]),
+                    json!([]),
+                    json!([]),
+                    json!([]),
+                ),
+                saved.clone(),
+                lookup(Uuid::from_u128(2), 0, 24),
+                step(
+                    json!([{"id": b, "local": 0, "external": 1, "scheduled": 22}]),
+                    json!([]),
+                    json!([]),
+                    json!([a]),
+                ),
+                saved.clone(),
+                step(
+                    json!([]),
+                    json!([]),
+                    json!([{"id": b, "computed": 23, "scheduled": 1}]),
+                    json!([]),
+                ),
+                saved,
+                json!({"op": "close", "finished": [b]}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_preempted_request_is_resumed_and_prefills_its_generated_tokens_again() {
+        let mut args = prefix_cache_args();
+        args.max_num_batched_tokens = Some(2);
+        let mut core = VllmCore::new(args);
+        // The manager holds the prompt only.
+        let (connector, peer) = worker(|message| if message["local"] == 0 { 100 } else { 0 });
+        core.set_kv_connector(connector.clone());
+        let passes = |core: &mut VllmCore, count| {
+            for _ in 0..count {
+                core.try_execute_hidden_pass(0.0).unwrap();
+                if connector.start_load().unwrap() {
+                    connector.wait_for_save().unwrap();
+                }
+            }
+        };
+        let a = core.receive(request(1, (300..306).collect(), 8));
+
+        // Six prompt tokens and six generated ones, eleven of them computed.
+        passes(&mut core, 6);
+        assert!(core.policy_preempt(0.0).is_some());
+        // Two blocks are still in G1. The other four tokens, all past the
+        // prompt, take two passes of the two-token budget; then `a` decodes.
+        passes(&mut core, 3);
+        drop((core, connector));
+
+        let entry = |local: usize, external: usize, scheduled: usize| {
+            let id = a.to_string();
+            json!([{"id": id, "local": local, "external": external, "scheduled": scheduled}])
+        };
+        let mut received = peer.join().unwrap().split_off(2);
+        received.retain(|message| message["op"] != "wait_for_save");
+        assert_eq!(
+            received,
+            [
+                lookup(a, 0, 6),
+                step(entry(0, 5, 1), json!([]), json!([]), json!([])),
+                lookup(a, 8, 12),
+                step(json!([]), entry(8, 0, 2), json!([]), json!([])),
+                step(
+                    json!([]),
+                    json!([]),
+                    json!([{"id": a.to_string(), "computed": 10, "scheduled": 2}]),
+                    json!([]),
+                ),
+            ]
+        );
+    }
+
+    /// Passes that run before the one admitting a request that arrives after
+    /// pass 0, which admits a first request and has a connector step, and
+    /// `decode_passes` passes that only decode.
+    #[rstest]
+    #[case::in_process_step_in_flight(true, 0, true, 0)]
+    #[case::in_process_step_at_its_end(true, 0, false, 0)]
+    #[case::in_process_decode_pass(true, 1, true, 1)]
+    #[case::step_in_worker_processes(false, 0, true, 1)]
+    fn an_arrival_during_an_in_process_connector_step_joins_the_next_pass(
+        #[case] in_process: bool,
+        #[case] decode_passes: usize,
+        #[case] pass_in_flight: bool,
+        #[case] skipped: usize,
+    ) {
+        let mut args = prefix_cache_args();
+        args.max_concurrent_batches = 2;
+        let mut core = VllmCore::new(args);
+        let (connector, _peer) = worker(|_| 0);
+        core.set_kv_connector(connector.clone());
+        if in_process {
+            core.set_kv_connector_in_process();
+        }
+
+        core.receive(request(1, (0..4).collect(), 8));
+        pass(&mut core, &connector);
+        for _ in 0..decode_passes {
+            core.try_execute_hidden_pass(0.0).unwrap();
+            assert!(!connector.has_step().unwrap());
+        }
+        let submit = SchedulerCommand::Submit(request(2, (100..104).collect(), 1));
+        core.apply_command_effects(submit, !pass_in_flight).unwrap();
+        let admitting_pass = (0..4).position(|_| {
+            let pass = core.try_execute_hidden_pass(0.0).unwrap();
+            if connector.has_step().unwrap() {
+                connector.start_load().unwrap();
+                connector.wait_for_save().unwrap();
+            }
+            !pass.admissions.is_empty()
+        });
+        assert_eq!(admitting_pass, Some(skipped));
+    }
+}

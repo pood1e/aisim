@@ -9,6 +9,7 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use crate::engine::belady::BeladyOracle;
+use crate::engine::external_kv_connector::KvConnector;
 use crate::engine::generalized::{EngineIdentity, GeneralizedMockerEngine, RankIdentity};
 use crate::engine::host_offload::{G2Binding, SharedG2Pool};
 use crate::engine::scheduler::{SchedulerRank, engine_seed_offset};
@@ -16,6 +17,29 @@ use crate::engine::{EngineConfig, TimingModel};
 
 /// A single-rank or attention-DP engine.
 pub type Engine = GeneralizedMockerEngine<SchedulerRank>;
+
+impl Engine {
+    /// The ranks' external KV connectors in DP-rank order; empty without
+    /// `kv_connector`. The pass driver calls `start_load` on each before the
+    /// modeled forward and `wait_for_save` after it.
+    pub fn kv_connectors(&self) -> Vec<Arc<KvConnector>> {
+        self.ranks()
+            .filter_map(|rank| rank.kv_connector().cloned())
+            .collect()
+    }
+
+    /// Whether vLLM would run this engine's KV connector steps in the engine
+    /// process behind a committed batch: a connector, async scheduling and
+    /// one rank in all, with the tensor-parallel size from
+    /// [`EngineFactory::with_tensor_parallel_size`]. Such a step blocks the
+    /// engine thread, so the scheduler admits a request that arrives during
+    /// it in the next pass, and vLLM processes the previous pass's outputs
+    /// only after it.
+    pub fn kv_connector_runs_in_process(&self) -> bool {
+        self.ranks()
+            .any(SchedulerRank::kv_connector_runs_in_process)
+    }
+}
 
 /// Constructs engines with one process-local timing provider.
 ///
@@ -29,6 +53,7 @@ pub struct EngineFactory {
     timing: Arc<dyn TimingModel>,
     belady_oracle: Option<BeladyOracle>,
     g2: Option<G2Binding>,
+    tensor_parallel_size: Option<u32>,
 }
 
 impl EngineFactory {
@@ -46,6 +71,7 @@ impl EngineFactory {
             timing,
             belady_oracle: None,
             g2: None,
+            tensor_parallel_size: None,
         })
     }
 
@@ -57,6 +83,7 @@ impl EngineFactory {
             timing,
             belady_oracle: None,
             g2: None,
+            tensor_parallel_size: None,
         })
     }
 
@@ -79,6 +106,15 @@ impl EngineFactory {
             registry: Arc::clone(&pool.0),
             tensor_parallel_size,
         })
+    }
+
+    /// State the tensor-parallel size of the engines this factory builds.
+    /// Only a KV connector reads it, see
+    /// [`Engine::kv_connector_runs_in_process`]; unset, the engines are taken
+    /// to step their workers in worker processes.
+    pub fn with_tensor_parallel_size(mut self, tensor_parallel_size: u32) -> Self {
+        self.tensor_parallel_size = Some(tensor_parallel_size);
+        self
     }
 
     pub(crate) fn reset_timing_evidence(&self) -> Result<()> {
@@ -117,6 +153,12 @@ impl EngineFactory {
         )?;
         if let Some(oracle) = &self.belady_oracle {
             rank.set_belady_oracle(oracle.clone());
+        }
+        if self
+            .config
+            .kv_connector_runs_in_process(self.tensor_parallel_size, identity.dp_size.get())
+        {
+            rank.set_kv_connector_in_process();
         }
         Ok(rank)
     }
@@ -261,6 +303,56 @@ mod tests {
             let timing = EngineConfig::default().built_in_timing_model().unwrap();
             assert!(EngineFactory::with_timing_model(declaration, timing).is_err());
         }
+    }
+
+    #[test]
+    fn kv_connector_ranks_connect_to_their_own_endpoints() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = |endpoint: &str| EngineConfig {
+            kv_connector: Some(crate::engine::KvConnectorConfig {
+                endpoint: dir.path().join(endpoint).to_str().unwrap().into(),
+                timeout_ms: 30_000,
+            }),
+            ..EngineConfig::default()
+        };
+        let build = |endpoint: &str, dp_size: u32| {
+            EngineFactory::new(config(endpoint))
+                .unwrap()
+                .build(EngineIdentity::new(3), NonZeroU32::new(dp_size).unwrap())
+                .map_err(|error| format!("{error:#}"))
+        };
+        // Each rank's worker accepts its own socket and answers the hello.
+        let workers = ["3-0.sock", "3-1.sock", "solo.sock"].map(|name| {
+            let listener = UnixListener::bind(dir.path().join(name));
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.unwrap().accept().unwrap();
+                BufReader::new(&stream)
+                    .read_line(&mut String::new())
+                    .unwrap();
+                stream.write_all(b"{\"ok\":true,\"v\":1}\n").unwrap();
+            })
+        });
+
+        let engine = build("{worker}-{dp_rank}.sock", 2).unwrap();
+        assert_eq!(engine.kv_connectors().len(), 2);
+        assert!(!engine.kv_connector_runs_in_process());
+        // One rank in all, as the driver states it: the step runs in process.
+        let solo = EngineFactory::new(config("solo.sock"))
+            .unwrap()
+            .with_tensor_parallel_size(1)
+            .build(EngineIdentity::new(3), NonZeroU32::MIN)
+            .unwrap();
+        assert!(solo.kv_connector_runs_in_process());
+        workers
+            .into_iter()
+            .for_each(|worker| worker.join().unwrap());
+        let shared = build("{worker}.sock", 2).err().unwrap();
+        assert!(shared.contains("needs {dp_rank}"), "{shared}");
+        // A rank without its worker does not run without a connector.
+        assert!(build("absent.sock", 1).is_err());
     }
 
     #[test]

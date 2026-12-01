@@ -68,7 +68,7 @@ domains instead of the single values above; see
 
 | Block | Page |
 | --- | --- |
-| `engine.mode`, `model`, `hardware`, `backend`, `backend_version`, `context_length`, `workers` roles, `tokenization`, `extra_cpu_overhead`, `detokenization` | [This page](#deployment-fields) |
+| `engine.mode`, `model`, `hardware`, `backend`, `backend_version`, `context_length`, `workers` roles, `tokenization`, `extra_cpu_overhead`, `detokenization`, `kv_connector` | [This page](#deployment-fields) |
 | `engine.workers.<role>.{hardware, startup_seconds, parallelism, scheduler}`, `engine.enable_chunked_prefill` | [Workers](workers.md) |
 | `engine.workers.<role>.kv_cache` | [KV cache](kv-cache.md) |
 | `engine.kv_transfer` | [P/D KV transfer](kv-transfer.md) |
@@ -113,6 +113,7 @@ Field tables on these pages use the following columns:
 | `engine.tokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Tokenizes each request on its worker before the engine; see [Request tokenization](#tokenization). A caller that opts in to [measured CPU overhead](#measured-cpu-overhead) fills it when unset. Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and SGLang frontend stages (which already price the tokenizer) are rejected. |
 | `engine.extra_cpu_overhead` | Unset (off) | predict only | Optional `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Delays every request before the engine by `base_ms + per_input_token_us × input tokens` without queueing; see [Extra CPU overhead](#extra-cpu-overhead). Filled like `engine.tokenization` by [measured CPU overhead](#measured-cpu-overhead). Same replay support and rejections as `engine.tokenization`. |
 | `engine.detokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_output_us` (finite and non-negative, default `0`). Detokenizes each pass's outputs on the worker that emits tokens before the client receives them; see [Response detokenization](#detokenization). Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and `traffic.load.agentic_profile` are rejected. |
+| `engine.kv_connector` | Unset (off) | predict only | `endpoint` (required Unix socket path; may contain `{worker}` and `{dp_rank}`) and `timeout_ms` (positive integer, default `30000`). Lets an external KV cache manager supply prompt tokens to the simulated engine; see [External KV manager](#kv-connector). One aggregated vLLM worker role with prefix caching, in online execution on a runner that declares the capability; `--stack engine`, `host_offload`, `g3_offload`, `kvcr`, `state_cache` and speculative decoding are rejected. |
 
 <a id="tokenization"></a>
 
@@ -332,6 +333,60 @@ frontend and the host CPU. The values above are only an illustration.
 - Replay telemetry samples count a completion when the engine finishes the
   request, before the client receives it.
 - Setting both costs to `0` is the same as omitting the block.
+
+<a id="kv-connector"></a>
+
+## External KV manager
+
+A vLLM deployment can keep KV cache outside the GPU in an external manager such
+as LMCache, which vLLM reaches through its KV connector. `engine.kv_connector`
+puts a real manager behind the simulated engine: AISim simulates the scheduler,
+the GPU KV cache and the forward time, and a connector worker process hosts the
+manager and performs its real lookups, loads and saves.
+
+```yaml
+engine:
+  kv_connector:
+    endpoint: /run/aisim/kv-{worker}-{dp_rank}.sock
+    timeout_ms: 30000
+```
+
+- When a waiting request comes up for admission, the engine first takes its
+  prefix hit in the GPU KV cache and then asks the worker how many of the
+  following tokens the manager can load. Like vLLM, it leaves at least the
+  last token to compute.
+- Loaded tokens take GPU KV blocks but no compute and none of the pass's token
+  budget. They count as cached tokens of the request, reported under the host
+  tier, and later requests can reuse their blocks from the GPU KV cache.
+- A request that does not fit yet holds nothing and is looked up again on the
+  next pass. So is a preempted request when it resumes.
+- For each pass that admits a request or continues a prefill, the worker
+  loads before the forward and saves after it. Passes that only decode do no
+  connector work: saves of generated tokens (LMCache `save_decode_cache`) are
+  not modeled.
+
+Because loads and saves take real time, the block requires online execution
+on a runner that declares support for it; `--stack engine` and offline
+execution reject it.
+
+Every attention-DP rank of every replica connects to its own socket when the
+engine starts. `{worker}` is replaced with the replica's worker ID and
+`{dp_rank}` with the rank; the endpoint needs `{worker}` with more than one
+replica and `{dp_rank}` with `attention_data` above 1. AISim does not start
+the workers: the connector worker is a separate program that speaks the
+engine's connector protocol, and one must be listening on each socket before
+the run starts.
+
+Two parts of vLLM's behavior are approximated. A resumed request is reported
+to the manager as vLLM's V2 model runner reports it, like a new request.
+Generated tokens are placeholders, since AISim produces no token IDs: reuse
+of generated tokens' KV by a later turn (LMCache `save_decode_cache`) and a
+resumed request's loads past the chunk boundary that follows its prompt are
+not modeled.
+
+`timeout_ms` bounds every reply, including all loads or all saves of one pass.
+A timeout, a lost connection or an error from the worker fails the run: the
+engine never treats a failure as a cache miss.
 
 ## Backend versions
 

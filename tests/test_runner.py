@@ -4004,6 +4004,61 @@ def test_tokenization_requires_capability_and_offline_replay() -> None:
         )
 
 
+def _kv_connector_prediction(connector: dict | None = None, **engine) -> CorePredictionConfig:
+    engine = {
+        "model": "example/model",
+        "hardware": "h200_sxm",
+        "context_length": 1024,
+        "workers": {"aggregated": {}},
+        "kv_connector": {"endpoint": "/run/kv-{worker}-{dp_rank}.sock", **(connector or {})},
+        **engine,
+    }
+    return CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_kv_connector_reaches_the_rank_and_requires_an_online_capable_runner() -> None:
+    spec = prediction_to_replay_spec(_kv_connector_prediction(), execution_mode="online")
+
+    assert spec.backend_deployment.agg_engine_args["kv_connector"] == {
+        "endpoint": "/run/kv-{worker}-{dp_rank}.sock",
+        "timeout_ms": 30_000,
+    }
+    engine = EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities()
+    assert not engine.supports_kv_connector
+    online = replace(engine, supported_execution_modes=("offline", "online"))
+    with pytest.raises(ValueError, match="does not support engine.kv_connector"):
+        online.require_compatible(spec)
+    online = replace(online, supports_kv_connector=True)
+    online.require_compatible(spec)
+    with pytest.raises(ValueError, match="engine.kv_connector requires online execution"):
+        online.require_compatible(replace(spec, execution_mode="offline"))
+
+
+def _aggregated(**worker) -> dict:
+    return {"workers": {"aggregated": worker}}
+
+
+@pytest.mark.parametrize(
+    ("connector", "engine", "message"),
+    [
+        ({}, {"backend": "sglang"}, "only for backend=vllm"),
+        ({}, {"mode": "disaggregated", "workers": {"prefill": {}, "decode": {}}}, "aggregated language workers only"),
+        ({}, {"nextn": 1, "nextn_accepted": 0.5}, "speculative decoding"),
+        ({}, _aggregated(kv_cache={"prefix_caching": False}), "requires prefix_caching=true"),
+        (
+            {},
+            _aggregated(kv_cache={"bytes_per_token": 16, "host_offload": {"num_host_blocks": 16}}),
+            "cannot be combined with host_offload",
+        ),
+        ({"endpoint": "/run/kv-{dp_rank}.sock"}, _aggregated(parallelism={"replicas": 2}), "needs {worker}"),
+        ({"endpoint": "/run/kv-{worker}.sock"}, _aggregated(parallelism={"attention_data": 2}), "needs {dp_rank}"),
+    ],
+)
+def test_prediction_rejects_unsupported_kv_connector(connector, engine, message) -> None:
+    with pytest.raises(ValidationError, match=message):
+        _kv_connector_prediction(connector, **engine)
+
+
 def test_native_replay_tokenizes_on_the_placed_worker() -> None:
     report = (
         EngineReplayRunnerFactory()

@@ -650,6 +650,23 @@ revisions named in the sections below.
 The identified upstream revision has no root NOTICE file. The repository's
 Apache-2.0 LICENSE supplies the license text; no upstream source file is vendored.
 
+The repository-root file `crates/core/src/engine/scheduler/vllm/core.rs` adapts
+the scheduler's use of a synchronous KV connector (when the connector is asked
+for external tokens, how they are allocated, budgeted and cached, and the
+attention-DP prefill cadence check after them) from vLLM v0.31.0, immutable
+commit `db9527a46873454610df6dbedf79a36d6bf1a7f6`:
+
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/sched/scheduler.py
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/kv_cache_manager.py
+
+Copyright contributors to the vLLM project. Licensed under Apache-2.0:
+https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/LICENSE
+
+This is a modified Rust simulation adaptation; the connector itself runs
+outside AISim. The identified upstream revision has no root NOTICE file. The
+repository's Apache-2.0 LICENSE supplies the license text; no upstream source
+file is vendored.
+
 The repository-root files
 `crates/core/src/engine/kv_manager/{state_cache_manager,vllm_backend}.rs`,
 `crates/core/src/engine/kv_manager/state_cache_tests.rs`,

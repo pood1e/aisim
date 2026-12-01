@@ -478,6 +478,7 @@ class RunnerCapabilities:
     supports_scheduler_launch: bool = False
     supports_deferred_encoder_overlay: bool = False
     supports_mtp_host_offload: bool = False
+    supports_kv_connector: bool = False
 
     supports_agentic_primers_only: bool = False
     supports_weka_chat_template: bool = False
@@ -684,6 +685,14 @@ class RunnerCapabilities:
                 raise ValueError("runner does not support explicit MTP expected acceptance; use --stack engine")
             if "afd" in rank and rank.get("enable_chunked_prefill") is not None:
                 raise ValueError("enable_chunked_prefill is unsupported for AFD")
+            if rank.get("kv_connector") is not None:
+                if not self.supports_kv_connector:
+                    raise ValueError(
+                        "runner does not support engine.kv_connector; select a stack that advertises this capability"
+                    )
+                # Loads and saves take real time, which only a wall-clock run spends.
+                if spec.execution_mode != "online":
+                    raise ValueError("engine.kv_connector requires online execution")
         if not self.supports_state_cache:
             for args in (deployment.agg_engine_args, deployment.prefill_engine_args, deployment.decode_engine_args):
                 if not args:
