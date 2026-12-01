@@ -296,6 +296,10 @@ def select_components(
             if _is_collector_path(path):
                 selected.update(COLLECTOR_COMPONENTS)
                 reasons.add("collector or performance data")
+            if path.startswith("python/aisim/src/aisim/kv_connector/"):
+                # A crates/core test runs this package as the worker of the Rust client.
+                selected.update(("rust", "rust_feature_modes"))
+                reasons.add("KV connector worker run by Rust tests")
             continue
 
         if path.startswith("tests/"):

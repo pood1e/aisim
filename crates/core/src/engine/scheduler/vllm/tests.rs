@@ -3961,8 +3961,8 @@ mod kv_connector {
 
     use super::*;
     use crate::engine::CacheTierAttribution;
-    use crate::engine::external_kv_connector::KvConnector;
     use crate::engine::external_kv_connector::tests::{scripted, worker};
+    use crate::engine::external_kv_connector::{KvConnector, KvConnectorConfig};
     use crate::engine::scheduler::EnginePassResult;
 
     fn request(id: u128, tokens: Vec<u32>, max_output_tokens: usize) -> DirectRequest {
@@ -4265,5 +4265,112 @@ mod kv_connector {
             !pass.admissions.is_empty()
         });
         assert_eq!(admitting_pass, Some(skipped));
+    }
+
+    /// The real client against the real worker (`python -m aisim.kv_connector
+    /// --engine fake`), which fails on an unknown op, a missing field, or a
+    /// step that does not continue what it was told before.
+    #[test]
+    fn the_python_worker_accepts_a_scheduled_run_and_records_what_the_core_admitted() {
+        use std::time::{Duration, Instant};
+
+        struct Worker(std::process::Child);
+        impl Drop for Worker {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let python = std::env::var_os("PYO3_PYTHON").unwrap_or_else(|| "python3".into());
+        // Holds the socket and the worker's files; removed on every exit.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        let spawned = std::process::Command::new(&python)
+            .args(["-m", "aisim.kv_connector", "--engine", "fake"])
+            .args(["--chunk-size", "4", "--block-size", "4", "--socket"])
+            .arg(&socket)
+            .arg("--out-dir")
+            .arg(dir.path())
+            .env(
+                "PYTHONPATH",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../python/aisim/src"),
+            )
+            .spawn();
+        let mut worker = match spawned {
+            Ok(child) => Worker(child),
+            // Only a missing interpreter skips, and not where CI requires Python.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && std::env::var_os("AIC_REQUIRE_EMBEDDED_ROUND_TRIP").is_none() =>
+            {
+                return eprintln!("skipped: cannot start {python:?}: {error}");
+            }
+            Err(error) => panic!("cannot start {python:?}: {error}"),
+        };
+        let config = KvConnectorConfig {
+            endpoint: socket.to_str().unwrap().to_string(),
+            timeout_ms: 30_000,
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let connector = loop {
+            match KvConnector::connect(&config, 0, 1, 4) {
+                Ok(connector) => break connector,
+                // Only a socket that is not there yet is retried, so a
+                // rejected hello shows the worker's reason.
+                Err(error) => {
+                    let exited = worker.0.try_wait().unwrap();
+                    let unbound = error.is::<std::io::Error>();
+                    assert!(
+                        unbound && exited.is_none() && Instant::now() < deadline,
+                        "worker is not ready ({exited:?}): {error:#}"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+
+        let mut core = six_block_core(&connector);
+        let a = core.receive(request(1, (300..320).collect(), 1));
+        let b = core.receive(request(2, (0..24).collect(), 1));
+        // `a` is computed and saved. `b` then needs all six blocks, which
+        // evicts `a` from G1, and prefills in two chunks.
+        for _ in 0..3 {
+            pass(&mut core, &connector);
+        }
+        // `c` extends `a`'s prompt, which only the worker still holds.
+        let c = core.receive(request(3, (300..322).collect(), 1));
+        let admitted = pass(&mut core, &connector);
+        assert_eq!(
+            admitted.admissions[0].cache_tier_attribution,
+            Some(CacheTierAttribution {
+                g1_reused_input_tokens: 0,
+                host_reused_input_tokens: 20,
+            })
+        );
+        connector.close().unwrap();
+        assert!(worker.0.wait().unwrap().success());
+
+        // What the worker recorded, in tokens, and what it was asked.
+        let read = |file: &str| std::fs::read_to_string(dir.path().join(file)).unwrap();
+        let columns = ["id", "local", "hit", "external", "loaded", "saved"];
+        let rows: Vec<Value> = read("requests.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .map(|row| columns.iter().map(|column| row[column].clone()).collect())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                json!([a, 0, 0, 0, 0, 20]),
+                json!([b, 0, 0, 0, 0, 24]),
+                json!([c, 0, 20, 20, 20, 0]),
+            ]
+        );
+        let stats: Value = serde_json::from_str(&read("stats.json")).unwrap();
+        let totals = &stats["totals"];
+        assert_eq!(
+            json!([stats["client"], totals["lookups"], totals["steps"]]),
+            json!([{"dp_rank": 1}, 4, 4])
+        );
     }
 }

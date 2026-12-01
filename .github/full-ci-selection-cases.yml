@@ -31,6 +31,20 @@ cases:
       - python_compatibility
       - release_artifact_contract
 
+  - id: kv-connector-worker
+    paths: [python/aisim/src/aisim/kv_connector/server.py]
+    run_all: false
+    selected:
+      - readme_commands
+      - platform_wheels
+      - rust
+      - rust_feature_modes
+      - application_test_wheel
+      - application_wheel
+      - application_tests
+      - python_compatibility
+      - release_artifact_contract
+
   - id: prediction
     paths: [python/aisim/src/aisim/generator/base.py]
     run_all: false
