@@ -123,7 +123,7 @@ pub(crate) struct GroupedBlockPool {
     /// The most active blocks seen since the last reset, for tests that
     /// observe a step's peak after the step.
     #[cfg(test)]
-    peak_active_blocks: std::cell::Cell<usize>,
+    peak_active_blocks: std::sync::atomic::AtomicUsize,
 }
 
 impl GroupedBlockPool {
@@ -140,18 +140,19 @@ impl GroupedBlockPool {
 
     #[cfg(test)]
     pub(crate) fn peak_active_blocks(&self) -> usize {
-        self.peak_active_blocks.get()
+        self.peak_active_blocks.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
     pub(crate) fn reset_peak_active_blocks(&self) {
-        self.peak_active_blocks.set(self.pool.num_active());
+        self.peak_active_blocks
+            .store(self.pool.num_active(), Ordering::Relaxed);
     }
 
     fn note_peak(&self) {
         #[cfg(test)]
         self.peak_active_blocks
-            .set(self.peak_active_blocks.get().max(self.pool.num_active()));
+            .fetch_max(self.pool.num_active(), Ordering::Relaxed);
     }
 
     pub(crate) fn key_hit(&self, group: u16, hash: SequenceHash) -> Option<PrefixHit> {
@@ -340,7 +341,7 @@ impl GroupedKvPool {
                 page_size_bytes,
                 id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
                 #[cfg(test)]
-                peak_active_blocks: std::cell::Cell::new(0),
+                peak_active_blocks: std::sync::atomic::AtomicUsize::new(0),
             }),
             ..Self::new(groups, capacity_bytes)
         }

@@ -33,7 +33,7 @@ use crate::engine::{
 };
 
 use super::{
-    EngineCore, EnginePassResult, KvEventVisibility, MockerMetrics,
+    EngineCore, EnginePassResult, KvEventVisibility, MockerMetrics, Scheduler,
     SchedulerCommand as CoreCommand, SchedulerCommandEffects as CoreCommandEffects,
     SchedulerCommandResult as CoreCommandResult, SchedulerLifecycleEvent as CoreLifecycle,
     SglangCore, VllmCore,
@@ -62,6 +62,10 @@ pub struct SchedulerRank {
     tracks_attention_dp_wait: bool,
     /// When the scheduled pass started, until it is resolved.
     scheduled_at_ms: Option<f64>,
+    /// Steps between the prefill cadence steps of an attention-DP group.
+    prefill_schedule_interval: usize,
+    /// Whether the prepared group step defers new prefills.
+    throttle_prefills: bool,
     /// vLLM `launch`: outputs the engine loop has not returned yet.
     held_outputs: Option<HeldOutputs>,
 }
@@ -105,6 +109,7 @@ impl SchedulerRank {
     pub(crate) fn set_belady_oracle(&mut self, oracle: crate::engine::belady::BeladyOracle) {
         match &mut self.core {
             EngineCore::Vllm(core) => core.set_belady_oracle(oracle),
+            EngineCore::Custom(_) => {}
             EngineCore::Sglang(core) => core.set_belady_oracle(oracle),
         }
     }
@@ -136,14 +141,15 @@ impl SchedulerRank {
     pub(crate) fn decode_load(&self) -> Option<(usize, usize)> {
         match &self.core {
             EngineCore::Sglang(core) => Some(core.decode_load()),
-            EngineCore::Vllm(_) => None,
+            EngineCore::Vllm(_) | EngineCore::Custom(_) => None,
         }
     }
 
     /// Per-rank G2 only. Shared G2 is observed through its deployment registry.
     pub(crate) fn per_rank_host_cache_metrics(&self) -> Option<crate::engine::HostCacheMetrics> {
         match &self.core {
-            EngineCore::Vllm(core) => core.per_rank_host_cache_metrics(),
+            EngineCore::Vllm(core) => Scheduler::per_rank_host_cache_metrics(core),
+            EngineCore::Custom(core) => core.per_rank_host_cache_metrics(),
             EngineCore::Sglang(core) => core.host_cache_metrics(),
         }
     }
@@ -179,6 +185,7 @@ impl SchedulerRank {
             normalize_sglang_attention_dp(&mut args, identity.dp_size.get())?;
         }
         let capture_kv_events = config.emit_kv_events;
+        let prefill_schedule_interval = args.prefill_schedule_interval;
         let core = match config.backend {
             Backend::Vllm | Backend::Trtllm => EngineCore::Vllm(VllmCore::new_with_worker_rank(
                 args,
@@ -207,7 +214,31 @@ impl SchedulerRank {
             phase_priced_forward_ns: 0,
             tracks_attention_dp_wait,
             scheduled_at_ms: None,
+            prefill_schedule_interval,
+            throttle_prefills: false,
             held_outputs: config.launch.map(|_| HeldOutputs::default()),
+        })
+    }
+
+    /// A rank around `scheduler`, priced by the configuration's built-in
+    /// timing and without `launch`.
+    #[cfg(test)]
+    pub(crate) fn with_scheduler(
+        scheduler: Box<dyn Scheduler>,
+        config: &EngineConfig,
+    ) -> Result<Self> {
+        Ok(Self {
+            core: EngineCore::Custom(scheduler),
+            handoff_requests: HashMap::new(),
+            timing: config.built_in_timing_model()?,
+            dp_rank: 0,
+            group_pricing: config.decode_speedup_ratio == 1.0,
+            phase_priced_forward_ns: 0,
+            tracks_attention_dp_wait: false,
+            scheduled_at_ms: None,
+            prefill_schedule_interval: config.prefill_schedule_interval,
+            throttle_prefills: false,
+            held_outputs: None,
         })
     }
 
@@ -242,8 +273,9 @@ impl SchedulerRank {
 
     fn metrics(&self) -> Metrics {
         let metrics = match &self.core {
-            EngineCore::Vllm(core) => core.mocker_metrics(),
+            EngineCore::Vllm(core) => Scheduler::make_stats(core),
             EngineCore::Sglang(core) => core.mocker_metrics(),
+            EngineCore::Custom(core) => core.make_stats(),
         };
         map_metrics(metrics)
     }
@@ -369,7 +401,12 @@ impl RankEngine for SchedulerRank {
     }
 
     fn prepare_group_pass(&mut self, wave_step: u64, dp_size: std::num::NonZeroU32) {
-        self.core.prepare_group_pass(wave_step, dp_size.get());
+        self.throttle_prefills = super::interface::throttles_prefills(
+            wave_step,
+            dp_size.get(),
+            self.prefill_schedule_interval,
+        );
+        self.core.prepare_group_pass(wave_step);
     }
 
     fn prefill_in_pass(&self) -> bool {
@@ -401,7 +438,7 @@ impl RankEngine for SchedulerRank {
         &mut self,
         now_ms: f64,
     ) -> Result<ScheduledPass<Self::PassStartEffects, Self::PendingPass>> {
-        let work = self.core.schedule_pass(now_ms)?;
+        let work = self.core.schedule_pass(now_ms, self.throttle_prefills)?;
         self.scheduled_at_ms = Some(now_ms);
         Ok(ScheduledPass::Unpriced(work))
     }
@@ -968,6 +1005,60 @@ mod tests {
         EncoderShape, HostOffloadObservation, HostOffloadObservationData, ImageSpec,
         NativeHostOffloadConfig, PressureKind, TimingModelConfig,
     };
+
+    #[test]
+    fn attention_dp_prefill_cadence_reaches_the_vllm_scheduler() {
+        let config = EngineConfig {
+            num_gpu_blocks: 64,
+            block_size: 4,
+            prefill_schedule_interval: 4,
+            ..EngineConfig::for_backend(Backend::Vllm)
+        };
+        let dp_size = NonZeroU32::new(2).unwrap();
+        let mut rank = SchedulerRank::new(
+            RankIdentity {
+                worker_id: 0,
+                dp_rank: 0,
+                dp_size,
+            },
+            &config,
+        )
+        .unwrap();
+        let mut now_ms = 0.0;
+        let mut submit = |rank: &mut SchedulerRank, id: u128, now_ms: f64| {
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "request_id": Uuid::from_u128(id),
+                "tokens": vec![id as u32; 4],
+                "max_output_tokens": 8,
+            }))
+            .unwrap();
+            let context = CommandContext {
+                now_ms,
+                pass_in_flight: false,
+            };
+            rank.apply_command_effects(Command::Submit(request), context, None)
+                .unwrap();
+        };
+        // (prefills scheduled, prefills left waiting) in the pass of a step.
+        let mut prefills_at = |rank: &mut SchedulerRank, wave_step: u64| {
+            rank.prepare_group_pass(wave_step, dp_size);
+            let pass = rank.execute_pass(now_ms).unwrap();
+            let effects = rank.complete_pass(pass.pending, pass.end_ms).unwrap();
+            now_ms = pass.end_ms;
+            let metrics = effects.forward_pass_metrics;
+            (metrics.num_prefill_requests, metrics.num_queued_prefill)
+        };
+
+        submit(&mut rank, 1, 0.0);
+        assert_eq!(prefills_at(&mut rank, 0), (1, 0));
+        submit(&mut rank, 2, 0.0);
+        // Off the cadence the waiting prefill stays deferred behind the
+        // running decode, for more passes than a new arrival waits anyway.
+        for wave_step in [5, 6, 7] {
+            assert_eq!(prefills_at(&mut rank, wave_step), (0, 1), "{wave_step}");
+        }
+        assert_eq!(prefills_at(&mut rank, 8), (1, 0));
+    }
 
     #[rstest::rstest]
     fn cache_salt_rejects_unsupported_backends_before_mutating_request_state(
