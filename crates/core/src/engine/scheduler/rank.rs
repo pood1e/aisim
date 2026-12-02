@@ -220,21 +220,25 @@ impl SchedulerRank {
         })
     }
 
-    /// A rank around `scheduler`, priced by the configuration's built-in
-    /// timing and without `launch`.
-    #[cfg(test)]
+    /// A rank around `scheduler`. The scheduler owns its KV tiers, and its
+    /// outputs leave when their pass ends.
     pub(crate) fn with_scheduler(
-        scheduler: Box<dyn Scheduler>,
+        identity: RankIdentity,
         config: &EngineConfig,
+        timing: Arc<dyn TimingModel>,
+        scheduler: Box<dyn Scheduler>,
     ) -> Result<Self> {
+        config.validate()?;
+        let tracks_attention_dp_wait =
+            identity.dp_size.get() > 1 && timing.tracks_attention_dp_wait();
         Ok(Self {
             core: EngineCore::Custom(scheduler),
             handoff_requests: HashMap::new(),
-            timing: config.built_in_timing_model()?,
-            dp_rank: 0,
+            timing,
+            dp_rank: identity.dp_rank,
             group_pricing: config.decode_speedup_ratio == 1.0,
             phase_priced_forward_ns: 0,
-            tracks_attention_dp_wait: false,
+            tracks_attention_dp_wait,
             scheduled_at_ms: None,
             prefill_schedule_interval: config.prefill_schedule_interval,
             throttle_prefills: false,

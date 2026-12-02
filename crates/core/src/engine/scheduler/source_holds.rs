@@ -78,7 +78,8 @@ pub struct SchedulerCommandEffects {
 }
 
 impl SchedulerCommandEffects {
-    pub(crate) fn new(result: SchedulerCommandResult) -> Self {
+    /// The effects of a command that produced only `result`.
+    pub fn new(result: SchedulerCommandResult) -> Self {
         Self {
             result,
             lifecycle_events: Vec::new(),
@@ -87,7 +88,8 @@ impl SchedulerCommandEffects {
         }
     }
 
-    pub(crate) fn retire(mut self, request_id: Uuid) -> Self {
+    /// Also report `request_id` as removed from the scheduler.
+    pub fn retire(mut self, request_id: Uuid) -> Self {
         self.retired_requests.push(request_id);
         self
     }

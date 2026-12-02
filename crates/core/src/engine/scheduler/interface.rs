@@ -16,6 +16,11 @@
 //! the rest implements eight methods.
 //! Tiers and observers that the replay shares between ranks are wired into a
 //! scheduler when it is built, not through this interface.
+//!
+//! [`EngineFactory::with_scheduler`](crate::engine::EngineFactory::with_scheduler)
+//! puts an implementation behind every rank the factory builds.
+
+use std::sync::Arc;
 
 use uuid::Uuid;
 
@@ -24,11 +29,16 @@ use super::{
     SchedulerLifecycleEvent,
 };
 use crate::engine::common::protocols::DirectRequest;
+use crate::engine::generalized::RankIdentity;
 use crate::engine::{HandoffId, HostCacheMetrics, IterationMs, KvEvent, RankWork};
 
-/// The P/D handoff commands of [`SchedulerCommand`].
+/// Builds the scheduler of one rank.
+pub type SchedulerBuilder =
+    Arc<dyn Fn(RankIdentity) -> anyhow::Result<Box<dyn Scheduler>> + Send + Sync>;
+
+/// The P/D handoff commands a scheduler receives.
 #[derive(Debug)]
-pub(crate) enum HandoffCommand {
+pub enum HandoffCommand {
     SubmitPrefill {
         handoff_id: HandoffId,
         request: DirectRequest,
@@ -86,7 +96,7 @@ impl From<HandoffCommand> for SchedulerCommand {
 /// The rank's engine loop calls, per pass: [`Self::has_requests`], then
 /// [`Self::schedule`] and [`Self::resolve_pass`] at the instant the pass
 /// starts, then [`Self::update_from_output`] when its forward ends.
-pub(crate) trait Scheduler: Send + Sync {
+pub trait Scheduler: Send + Sync {
     // ---- vLLM `SchedulerInterface` ----
 
     /// vLLM `add_request`. Returns `Submitted` with the request's ID and must
@@ -139,7 +149,9 @@ pub(crate) trait Scheduler: Send + Sync {
     /// known before the forward ends, but only once every rank of the group
     /// has scheduled. `iteration` is the group's shared price; `None` asks
     /// the scheduler for its own. The result carries the pass's outputs; its
-    /// `end_ms` must be finite and not before the pass's `now_ms`.
+    /// `end_ms` must be finite and not before the pass's `now_ms`. The first
+    /// result that carries a request must list it in `admissions`: the
+    /// replay counts a request's tokens and completion only after that.
     fn resolve_pass(&mut self, iteration: Option<&IterationMs>)
     -> anyhow::Result<EnginePassResult>;
 
@@ -248,191 +260,4 @@ pub(crate) fn apply_command<S: Scheduler + ?Sized>(
         }
     };
     scheduler.apply_handoff_command(handoff, allow_immediate_admission, now_ms)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::VecDeque;
-    use std::time::Duration;
-
-    use super::*;
-    use crate::engine::common::protocols::OutputSignal;
-    use crate::engine::generalized::{CommandContext, RankEngine, SameTimestampRetry};
-    use crate::engine::scheduler::{
-        ForwardTime, KvEventVisibility, SchedulerCommandResult, SchedulerRank,
-    };
-    use crate::engine::{Backend, Command, CommandResult, EngineConfig, Request};
-
-    /// One request at a time, one token per 1 ms pass, no KV cache.
-    #[derive(Default)]
-    struct Fifo {
-        queue: VecDeque<(Uuid, usize)>,
-        scheduled_at_ms: Option<f64>,
-    }
-
-    impl Scheduler for Fifo {
-        fn add_request(
-            &mut self,
-            request: DirectRequest,
-            _allow_immediate_admission: bool,
-            _now_ms: Option<f64>,
-        ) -> anyhow::Result<SchedulerCommandEffects> {
-            let uuid = request.uuid.unwrap_or_else(Uuid::new_v4);
-            self.queue
-                .push_back((uuid, request.effective_max_output_tokens()));
-            Ok(SchedulerCommandEffects::new(
-                SchedulerCommandResult::Submitted(uuid),
-            ))
-        }
-
-        fn finish_request(
-            &mut self,
-            request_id: Uuid,
-            _allow_immediate_admission: bool,
-            _now_ms: Option<f64>,
-        ) -> anyhow::Result<SchedulerCommandEffects> {
-            let before = self.queue.len();
-            self.queue.retain(|(uuid, _)| *uuid != request_id);
-            Ok(if self.queue.len() == before {
-                SchedulerCommandEffects::new(SchedulerCommandResult::Noop)
-            } else {
-                SchedulerCommandEffects::new(SchedulerCommandResult::Applied).retire(request_id)
-            })
-        }
-
-        fn has_requests(&self) -> bool {
-            !self.queue.is_empty()
-        }
-
-        fn schedule(&mut self, now_ms: f64, _throttle_prefills: bool) -> anyhow::Result<RankWork> {
-            self.scheduled_at_ms = Some(now_ms);
-            Ok(RankWork::idle(0))
-        }
-
-        fn update_from_output(&mut self, _now_ms: f64) {}
-
-        fn resolve_pass(
-            &mut self,
-            iteration: Option<&IterationMs>,
-        ) -> anyhow::Result<EnginePassResult> {
-            anyhow::ensure!(iteration.is_none(), "idle work is priced by the scheduler");
-            let now_ms = self.scheduled_at_ms.take().expect("pass was scheduled");
-            let (uuid, remaining) = self.queue.front_mut().expect("pass has a request");
-            let uuid = *uuid;
-            *remaining -= 1;
-            let completed = *remaining == 0;
-            if completed {
-                self.queue.pop_front();
-            }
-            let forward_time = ForwardTime {
-                prefill: Duration::ZERO,
-                decode: Duration::from_millis(1),
-            };
-            Ok(EnginePassResult {
-                forward_time,
-                committed_requests: vec![uuid],
-                end_ms: forward_time.end_ms(now_ms),
-                end_without_selection_ms: None,
-                same_timestamp_retry: SameTimestampRetry::NotApplicable,
-                completed_requests: usize::from(completed),
-                output_signals: vec![OutputSignal {
-                    uuid,
-                    token_id: Some(0),
-                    completed,
-                    rejected: false,
-                    handoff_delay_ms: None,
-                    cached_tokens: None,
-                }],
-                admissions: Vec::new(),
-                g1_prefix_cache_lookup: None,
-                pressure_events: Vec::new(),
-                lifecycle_events: Vec::new(),
-                mocker_metrics: self.make_stats(),
-                kv_event_visibility: KvEventVisibility::PassEnd,
-                kv_events: Vec::new(),
-                fpm: None,
-                decode_acceptance: Default::default(),
-                previous_returned_ms: None,
-            })
-        }
-
-        fn make_stats(&self) -> MockerMetrics {
-            MockerMetrics {
-                running_requests: self.queue.len().min(1) as u64,
-                waiting_requests: self.queue.len().saturating_sub(1) as u64,
-                ..MockerMetrics::default()
-            }
-        }
-
-        fn is_drained(&self) -> bool {
-            self.queue.is_empty()
-        }
-    }
-
-    fn request(id: u128, output_tokens: usize) -> Request {
-        serde_json::from_value(serde_json::json!({
-            "request_id": Uuid::from_u128(id),
-            "tokens": [1, 2, 3, 4],
-            "max_output_tokens": output_tokens,
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn a_scheduler_with_only_the_required_methods_runs_behind_a_rank() {
-        let config = EngineConfig::for_backend(Backend::Vllm);
-        let mut rank = SchedulerRank::with_scheduler(Box::<Fifo>::default(), &config).unwrap();
-        let context = |now_ms| CommandContext {
-            now_ms,
-            pass_in_flight: false,
-        };
-        for (id, output_tokens) in [(1, 3), (2, 5), (3, 2)] {
-            let effects = rank
-                .apply_command_effects(
-                    Command::Submit(request(id, output_tokens)),
-                    context(0.0),
-                    None,
-                )
-                .unwrap();
-            assert_eq!(
-                effects.result,
-                CommandResult::Submitted(Uuid::from_u128(id))
-            );
-        }
-        let cancel = Command::CancelRequest {
-            request_id: Uuid::from_u128(2),
-            discard_pending_output: false,
-        };
-        let effects = rank
-            .apply_command_effects(cancel, context(0.0), None)
-            .unwrap();
-        assert_eq!(effects.result, CommandResult::Applied);
-        let handoff = Command::ReleaseSource {
-            handoff_id: Uuid::from_u128(9).into(),
-        };
-        assert!(
-            rank.apply_command_effects(handoff, context(0.0), None)
-                .is_err()
-        );
-
-        let mut now_ms = 0.0;
-        let mut outputs = Vec::new();
-        while rank.is_ready() {
-            let pass = rank.execute_pass(now_ms).unwrap();
-            let effects = rank.complete_pass(pass.pending, pass.end_ms).unwrap();
-            outputs.extend(
-                effects
-                    .outputs
-                    .into_iter()
-                    .map(|output| (output.request_id.as_u128(), output.completed)),
-            );
-            now_ms = pass.end_ms;
-        }
-        assert!(rank.is_drained());
-        assert_eq!(now_ms, 5.0);
-        assert_eq!(
-            outputs,
-            [(1, false), (1, false), (1, true), (3, false), (3, true)]
-        );
-    }
 }

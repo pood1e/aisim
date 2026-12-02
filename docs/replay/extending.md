@@ -7,7 +7,8 @@ SPDX-License-Identifier: Apache-2.0
 
 Keep simulation changes in the layer that owns the behavior. Public Python
 runner and native placement/scaling extensions are described by the
-[adapter ABI](../adapters/README.md); this page covers in-tree changes.
+[adapter ABI](../adapters/README.md); this page covers in-tree changes and the
+[scheduler interface](#scheduler-interface) a Rust crate can implement.
 
 ## Ownership and code paths
 
@@ -26,6 +27,49 @@ Native `Replayer` owns virtual time and both topology runtimes. Scheduler
 changes belong in the engine; placement policy should not alter allocation or
 pretend pending KV has arrived. A new Python capability must have matching native
 validation because direct native callers bypass public configuration.
+
+## Scheduler interface
+
+A Rust crate can replace a backend's scheduler with its own by implementing
+[`Scheduler`](../../crates/core/src/engine/scheduler/interface.rs) and handing a
+builder to `ReplayEngineFactory::with_scheduler` (or
+`EngineFactory::with_scheduler` for one engine). The builder runs once per rank.
+The interface is new and may change between releases.
+
+The scheduler owns its request queues and its KV cache, as a vLLM scheduler
+does. The replay's shared tiers are not wired into it, so the engine
+configuration must leave `host_offload` unset, and its KV cache fields are not
+read.
+
+The first six methods take the names and call order of vLLM's
+`SchedulerInterface`; `resolve_pass` and `is_drained` are required too.
+
+| Method | Called |
+| --- | --- |
+| `add_request`, `finish_request` | When a request arrives or its client leaves |
+| `has_requests` | Before each pass: whether to take a step now |
+| `schedule` | At the instant a pass starts; returns the pass's model work |
+| `resolve_pass` | At the same instant, once the pass has a price; returns its outputs and end time |
+| `update_from_output` | When the pass's forward ends |
+| `make_stats` | After commands and passes |
+| `is_drained` | To decide whether the rank owns anything still |
+
+A simulated forward returns only a duration, which is known before the forward
+ends. A scheduler therefore decides a pass and its outputs in `schedule`,
+receives the duration in `resolve_pass`, and releases what the pass finished in
+`update_from_output`. Returning `RankWork::idle` from `schedule` leaves the
+pass to the scheduler's own pricing: `resolve_pass` then receives `None` and
+sets `end_ms` itself. A pass's first result for a request must list it in
+`admissions`, because the replay counts a request's tokens and completion only
+after its admission.
+
+The remaining methods have defaults. A scheduler that models transfers reports
+their end through `next_internal_deadline_ms` and advances them in
+`process_internal_work`. The replay asks every rank with a custom scheduler for
+that deadline at each timestamp, whether or not the scheduler ever has one. One that takes part in P/D implements
+`apply_handoff_command`; the default rejects the commands.
+[`scheduler_interface.rs`](../../crates/core/tests/scheduler_interface.rs) holds
+a complete FIFO example.
 
 ## Timestamp and lifecycle invariants
 

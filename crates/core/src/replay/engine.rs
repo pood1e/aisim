@@ -426,6 +426,8 @@ pub struct ReplayEngineFactory {
     decode_timing: Option<Arc<dyn TimingModel>>,
     /// Prices the encoder pool's forwards; resolved like a rank's model.
     encoder_timing: Option<Arc<dyn TimingModel>>,
+    /// Replaces the backend's built-in scheduler on every rank of every role.
+    scheduler: Option<crate::engine::SchedulerBuilder>,
 }
 
 impl ReplayEngineFactory {
@@ -435,6 +437,7 @@ impl ReplayEngineFactory {
             prefill_timing: None,
             decode_timing: None,
             encoder_timing: None,
+            scheduler: None,
         }
     }
 
@@ -444,6 +447,7 @@ impl ReplayEngineFactory {
             prefill_timing: None,
             decode_timing: None,
             encoder_timing: None,
+            scheduler: None,
         }
     }
 
@@ -456,7 +460,23 @@ impl ReplayEngineFactory {
             prefill_timing: prefill,
             decode_timing: decode,
             encoder_timing: None,
+            scheduler: None,
         }
+    }
+
+    /// Put the scheduler `build` returns behind every rank, in place of the
+    /// backend's own; see [`EngineFactory::with_scheduler`].
+    pub fn with_scheduler(
+        mut self,
+        build: impl Fn(
+            crate::engine::generalized::RankIdentity,
+        ) -> anyhow::Result<Box<dyn crate::engine::Scheduler>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.scheduler = Some(Arc::new(build));
+        self
     }
 
     pub fn with_encoder_timing(mut self, timing: Arc<dyn TimingModel>) -> Self {
@@ -592,6 +612,10 @@ impl ReplayEngineFactory {
             None => EngineFactory::new(role.rank),
         }
         .map_err(engine_error)?;
+        let factory = match &self.scheduler {
+            Some(build) => factory.with_scheduler_builder(Arc::clone(build)),
+            None => factory,
+        };
         Ok(ReplayRoleFactory {
             factory,
             needs_belady_oracle: config.kv_eviction_policy == KvEvictionPolicy::Belady,

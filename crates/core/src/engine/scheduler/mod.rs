@@ -24,7 +24,7 @@ use crate::engine::{
     CacheTierAttribution, DecodeAcceptance, HostOffloadObserver, IterationMs, KvEvent,
     KvHintSource, PressureEvent, RankWork, modeled_duration_ms,
 };
-pub(crate) use interface::Scheduler;
+pub use interface::{HandoffCommand, Scheduler, SchedulerBuilder};
 pub(crate) use kv_event_sink::{CapturedKvEventBuffer, capture_kv_event_sink};
 pub(crate) use source_holds::{
     ActiveHandoffRequests, DestinationHolds, PendingDestinations, RemovedSource, SourceCompletion,
@@ -272,18 +272,28 @@ impl MockerMetrics {
     }
 }
 
+/// A request's admission into a pass.
 #[derive(Debug, Clone)]
-pub(crate) struct AdmissionEvent {
-    pub(crate) uuid: Uuid,
-    pub(crate) reused_input_tokens: usize,
-    pub(crate) cache_tier_attribution: Option<CacheTierAttribution>,
+pub struct AdmissionEvent {
+    pub uuid: Uuid,
+    /// Prompt tokens the request reuses from all KV-cache tiers.
+    pub reused_input_tokens: usize,
+    /// Which tiers they came from, when the scheduler tracks it.
+    pub cache_tier_attribution: Option<CacheTierAttribution>,
 }
 
+/// What one scheduler pass produced, from [`Scheduler::resolve_pass`].
+///
+/// Build it with [`Self::new`]; the fields a scheduler outside this crate may
+/// set are public, and more can be added.
 #[derive(Debug, Clone)]
-pub(crate) struct EnginePassResult {
+#[non_exhaustive]
+pub struct EnginePassResult {
     pub(crate) forward_time: ForwardTime,
-    pub(crate) committed_requests: Vec<Uuid>,
-    pub(crate) end_ms: f64,
+    /// Requests the pass committed work for.
+    pub committed_requests: Vec<Uuid>,
+    /// When the pass's forward ends.
+    pub end_ms: f64,
     /// Modeled pass boundary with serial batch selection excluded, when charged.
     pub(crate) end_without_selection_ms: Option<f64>,
     /// Scheduler-owned same-timestamp convergence status. This is not an
@@ -291,8 +301,12 @@ pub(crate) struct EnginePassResult {
     pub(crate) same_timestamp_retry: SameTimestampRetry,
     #[cfg(test)]
     pub(crate) completed_requests: usize,
-    pub(crate) output_signals: Vec<OutputSignal>,
-    pub(crate) admissions: Vec<AdmissionEvent>,
+    /// The tokens and completions of the pass, released when its forward
+    /// ends.
+    pub output_signals: Vec<OutputSignal>,
+    /// The requests the pass admits. The replay counts a request's tokens
+    /// and completion only once it has been admitted.
+    pub admissions: Vec<AdmissionEvent>,
     pub(crate) g1_prefix_cache_lookup: Option<crate::engine::PrefixCacheLookupCounts>,
     /// KV-pressure actions committed while selecting this pass.
     pub(crate) pressure_events: Vec<PressureEvent>,
@@ -302,7 +316,7 @@ pub(crate) struct EnginePassResult {
     /// KV events to the event observer or publisher sink.
     pub(crate) kv_event_visibility: KvEventVisibility,
     /// Observer-visible KV events emitted during this pass.
-    pub(crate) kv_events: Vec<KvEvent>,
+    pub kv_events: Vec<KvEvent>,
     /// Forward pass metrics snapshot for this iteration.
     pub(crate) fpm: Option<ForwardPassSnapshot>,
     pub(crate) decode_acceptance: DecodeAcceptance,
@@ -310,6 +324,35 @@ pub(crate) struct EnginePassResult {
     /// outputs, after launching this pass. `None` when the previous pass's
     /// outputs left at its end.
     pub(crate) previous_returned_ms: Option<f64>,
+}
+
+impl EnginePassResult {
+    /// A pass whose forward ends at `end_ms` and yields `output_signals`.
+    pub fn new(end_ms: f64, output_signals: Vec<OutputSignal>) -> Self {
+        Self {
+            forward_time: ForwardTime::default(),
+            committed_requests: Vec::new(),
+            end_ms,
+            end_without_selection_ms: None,
+            same_timestamp_retry: SameTimestampRetry::NotApplicable,
+            #[cfg(test)]
+            completed_requests: output_signals
+                .iter()
+                .filter(|signal| signal.completed)
+                .count(),
+            output_signals,
+            admissions: Vec::new(),
+            g1_prefix_cache_lookup: None,
+            pressure_events: Vec::new(),
+            lifecycle_events: Vec::new(),
+            mocker_metrics: MockerMetrics::default(),
+            kv_event_visibility: KvEventVisibility::PassEnd,
+            kv_events: Vec::new(),
+            fpm: None,
+            decode_acceptance: DecodeAcceptance::default(),
+            previous_returned_ms: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,9 +398,9 @@ pub(crate) enum EngineCore {
     /// what a direct call does.
     Vllm(VllmCore),
     Sglang(SglangCore),
-    /// Any other scheduler behind the interface. The replay's shared tiers
-    /// and observers are not wired into it.
-    #[cfg_attr(not(test), allow(dead_code, reason = "no production constructor yet"))]
+    /// Any other scheduler behind the interface, from
+    /// `EngineFactory::with_scheduler`. The replay's shared tiers and
+    /// observers are not wired into it.
     Custom(Box<dyn Scheduler>),
 }
 
